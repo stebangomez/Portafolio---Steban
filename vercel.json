@@ -1,0 +1,8 @@
+{
+  "crons": [
+    {
+      "path": "/api/wake-supabase",
+      "schedule": "0 12 * * *"
+    }
+  ]
+}

@@ -3,6 +3,12 @@ class StorageService {
         this.dbConfig = AppConfig.CV_DB;
         this.supabaseConfig = AppConfig.SUPABASE;
         this.supabase = null;
+        this.cloudReachable = null;
+        this.lastCloudError = null;
+        this.lastUploadError = null;
+        this._pendingCloudSyncs = new Set();
+        this._projectSyncQueue = Promise.resolve();
+        this._syncListeners = new Set();
         this.initSupabaseClient();
     }
 
@@ -26,6 +32,89 @@ class StorageService {
         }
     }
 
+    onSyncStatusChange(callback) {
+        if (typeof callback === 'function') {
+            this._syncListeners.add(callback);
+        }
+    }
+
+    notifySyncStatus(status) {
+        this._syncListeners.forEach((cb) => {
+            try {
+                cb(status);
+            } catch {}
+        });
+    }
+
+    isNetworkErrorMessage(message) {
+        const msg = String(message || '').toLowerCase();
+        return (
+            msg.includes('failed to fetch') ||
+            msg.includes('networkerror') ||
+            msg.includes('network request failed') ||
+            msg.includes('load failed') ||
+            msg.includes('err_name_not_resolved') ||
+            msg.includes('fetch') ||
+            msg.includes('timeout') ||
+            msg.includes('unexpected token') ||
+            msg.includes('not valid json') ||
+            msg.includes('521') ||
+            msg.includes('502') ||
+            msg.includes('503') ||
+            msg.includes('504') ||
+            msg.includes('530')
+        );
+    }
+
+    async wakeCloudProject() {
+        try {
+            const resp = await fetch('/api/wake-supabase', {
+                method: 'POST',
+                headers: { Accept: 'application/json' }
+            });
+            if (!resp.ok) {
+                return { ok: false, status: 'unavailable' };
+            }
+            return await resp.json();
+        } catch {
+            return { ok: false, status: 'unavailable' };
+        }
+    }
+
+    formatCloudError(error) {
+        const raw = typeof error === 'string' ? error : error?.message || 'Error desconocido de sincronización';
+        const lower = raw.toLowerCase();
+
+        if (this.isNetworkErrorMessage(raw)) {
+            return 'No hay conexión con el servidor de Supabase (es posible que el proyecto esté pausado o sin internet).';
+        }
+        if (
+            lower.includes('row-level security') ||
+            lower.includes('permission denied') ||
+            lower.includes('jwt') ||
+            lower.includes('unauthorized') ||
+            lower.includes('not authenticated') ||
+            lower.includes('401') ||
+            lower.includes('403')
+        ) {
+            return 'Tu sesión en la nube no está autenticada o expiró. Cierra sesión e ingresa con tu contraseña oficial de Supabase.';
+        }
+        return raw;
+    }
+
+    trackCloudPromise(promise) {
+        this._pendingCloudSyncs.add(promise);
+        promise.finally(() => {
+            this._pendingCloudSyncs.delete(promise);
+        });
+        return promise;
+    }
+
+    async flushCloudSyncs() {
+        if (this._pendingCloudSyncs.size === 0) return;
+        await Promise.allSettled(Array.from(this._pendingCloudSyncs));
+    }
+
     onPasswordRecovery(callback) {
         if (!this.supabase || typeof callback !== 'function') return;
         this.supabase.auth.onAuthStateChange((event, session) => {
@@ -37,7 +126,7 @@ class StorageService {
 
     async signInAdmin(email, password) {
         if (!this.supabase) {
-            return { ok: false, error: 'Cliente Supabase no disponible' };
+            return { ok: false, isNetworkError: true, error: 'Cliente Supabase no disponible' };
         }
         try {
             const { data, error } = await this.supabase.auth.signInWithPassword({
@@ -45,11 +134,28 @@ class StorageService {
                 password
             });
             if (error) {
-                return { ok: false, error: error.message };
+                const isNet = this.isNetworkErrorMessage(error.message);
+                if (isNet) {
+                    this.cloudReachable = false;
+                    this.lastCloudError = this.formatCloudError(error);
+                } else {
+                    this.cloudReachable = true;
+                }
+                return { ok: false, isNetworkError: isNet, error: error.message };
             }
-            return { ok: true, user: data.user, session: data.session };
+            this.cloudReachable = true;
+            this.lastCloudError = null;
+            this.notifySyncStatus({ ok: true, authenticated: true });
+            return { ok: true, isNetworkError: false, user: data.user, session: data.session };
         } catch (err) {
-            return { ok: false, error: err.message || 'Error de red al autenticar' };
+            const isNet = this.isNetworkErrorMessage(err?.message);
+            this.cloudReachable = false;
+            this.lastCloudError = this.formatCloudError(err);
+            return {
+                ok: false,
+                isNetworkError: isNet,
+                error: err?.message || 'Error de red al autenticar'
+            };
         }
     }
 
@@ -63,11 +169,11 @@ class StorageService {
                 redirectTo
             });
             if (error) {
-                return { ok: false, error: error.message };
+                return { ok: false, error: this.formatCloudError(error) };
             }
             return { ok: true };
         } catch (err) {
-            return { ok: false, error: err.message || 'Error enviando correo de recuperación' };
+            return { ok: false, error: this.formatCloudError(err) };
         }
     }
 
@@ -85,19 +191,35 @@ class StorageService {
             return { ok: false, error: 'La nueva contraseña debe tener al menos 6 caracteres.' };
         }
 
-        // 1. Guardar localmente y en la configuración de Supabase (textos_sitio -> config.admin_password)
-        this.setJSON(AppConfig.STORAGE_KEYS.ADMIN_PASSWORD, cleanPassword, { syncCloud: true });
+        if (!this.supabase) {
+            return { ok: false, error: 'Cliente Supabase no disponible.' };
+        }
 
-        // 2. Si hay sesión activa en Supabase Auth (ej. desde link de correo o login), actualizar también Auth
-        if (this.supabase) {
-            try {
-                const { data: sessionData } = await this.supabase.auth.getSession();
-                if (sessionData?.session) {
-                    await this.supabase.auth.updateUser({ password: cleanPassword });
-                }
-            } catch (err) {
-                console.warn('Nota: contraseña actualizada en base de datos; Auth se sincronizará en el próximo acceso:', err);
+        const hasSession = await this.hasActiveSupabaseSession();
+        if (!hasSession) {
+            return {
+                ok: false,
+                error: 'No hay una sesión activa en Supabase Auth. Inicia sesión con tu contraseña oficial o usa "¿Olvidaste tu contraseña?".'
+            };
+        }
+
+        try {
+            const { error: authErr } = await this.supabase.auth.updateUser({ password: cleanPassword });
+            if (authErr) {
+                return { ok: false, error: this.formatCloudError(authErr) };
             }
+        } catch (err) {
+            return { ok: false, error: this.formatCloudError(err) };
+        }
+
+        const saveResult = await this.setJSONAsync(AppConfig.STORAGE_KEYS.ADMIN_PASSWORD, cleanPassword, {
+            syncCloud: true
+        });
+        if (!saveResult.cloudOk) {
+            return {
+                ok: false,
+                error: saveResult.error || 'Se actualizó Auth pero no se pudo guardar en textos_sitio.'
+            };
         }
 
         return { ok: true };
@@ -106,7 +228,9 @@ class StorageService {
     async signOutAdmin() {
         if (!this.supabase) return;
         try {
+            await this.flushCloudSyncs();
             await this.supabase.auth.signOut();
+            this.notifySyncStatus({ ok: true, authenticated: false });
         } catch (error) {
             console.warn('Error cerrando sesión en Supabase:', error);
         }
@@ -133,16 +257,51 @@ class StorageService {
     }
 
     setJSON(key, value, options = { syncCloud: true }) {
+        let localOk = false;
         try {
             localStorage.setItem(key, JSON.stringify(value));
-            if (options?.syncCloud !== false && this.supabase) {
-                this.syncKeyToCloud(key, value);
-            }
-            return true;
+            localOk = true;
         } catch (error) {
             console.error(`Error guardando clave "${key}" en localStorage:`, error);
-            return false;
         }
+
+        if (options?.syncCloud !== false && this.supabase) {
+            this.trackCloudPromise(this.syncKeyToCloud(key, value));
+        }
+
+        return localOk;
+    }
+
+    async setJSONAsync(key, value, options = { syncCloud: true }) {
+        let localOk = false;
+        let localError = null;
+        try {
+            localStorage.setItem(key, JSON.stringify(value));
+            localOk = true;
+        } catch (error) {
+            localError =
+                error?.name === 'QuotaExceededError'
+                    ? 'El almacenamiento local del navegador está lleno.'
+                    : error?.message || 'Error guardando en navegador.';
+            console.error(`Error guardando clave "${key}" en localStorage:`, error);
+        }
+
+        if (options?.syncCloud === false || !this.supabase) {
+            return {
+                ok: localOk,
+                localOk,
+                cloudOk: options?.syncCloud === false,
+                error: localError
+            };
+        }
+
+        const cloudRes = await this.trackCloudPromise(this.syncKeyToCloud(key, value));
+        return {
+            ok: cloudRes.ok,
+            localOk,
+            cloudOk: cloudRes.ok,
+            error: cloudRes.ok ? localError : cloudRes.error
+        };
     }
 
     getSession(key) {
@@ -164,6 +323,7 @@ class StorageService {
     async syncFromCloud() {
         if (!this.supabase) return false;
         let updatedAny = false;
+        let networkFailure = null;
 
         try {
             // 1. Sincronizar proyectos desde tabla 'proyectos'
@@ -174,7 +334,12 @@ class StorageService {
                 .order('orden', { ascending: true })
                 .order('created_at', { ascending: true });
 
-            if (!errProj && Array.isArray(rowsProyectos) && rowsProyectos.length > 0) {
+            if (errProj) {
+                if (this.isNetworkErrorMessage(errProj.message)) {
+                    networkFailure = errProj;
+                }
+                console.warn('Error leyendo proyectos desde Supabase:', errProj.message);
+            } else if (Array.isArray(rowsProyectos) && rowsProyectos.length > 0) {
                 const mappedProjects = rowsProyectos.map((row) => {
                     const rawLink = row.enlace_proyecto || '';
                     const isGalleryLink = rawLink.startsWith('2d-gallery:');
@@ -214,8 +379,13 @@ class StorageService {
                 .from(this.supabaseConfig.TABLES.TEXTS)
                 .select('clave, contenido');
 
-            if (!errText && Array.isArray(rowsTextos) && rowsTextos.length > 0) {
-                const currentTexts = this.getJSON(AppConfig.STORAGE_KEYS.TEXTS, {});
+            if (errText) {
+                if (this.isNetworkErrorMessage(errText.message)) {
+                    networkFailure = networkFailure || errText;
+                }
+                console.warn('Error leyendo textos desde Supabase:', errText.message);
+            } else if (Array.isArray(rowsTextos)) {
+                const syncedTexts = {};
                 let hasPageKeys = false;
 
                 rowsTextos.forEach((row) => {
@@ -242,13 +412,13 @@ class StorageService {
                             this.setJSON(AppConfig.STORAGE_KEYS.ADMIN_PASSWORD, row.contenido.trim(), { syncCloud: false });
                         }
                     } else if (row.clave.startsWith('index.') || row.clave.startsWith('about.')) {
-                        currentTexts[row.clave] = row.contenido;
+                        syncedTexts[row.clave] = row.contenido;
                         hasPageKeys = true;
                     }
                 });
 
+                this.setJSON(AppConfig.STORAGE_KEYS.TEXTS, syncedTexts, { syncCloud: false });
                 if (hasPageKeys) {
-                    this.setJSON(AppConfig.STORAGE_KEYS.TEXTS, currentTexts, { syncCloud: false });
                     updatedAny = true;
                 }
             }
@@ -258,7 +428,12 @@ class StorageService {
                 .from(this.supabaseConfig.TABLES.LINKS)
                 .select('clave, titulo, url');
 
-            if (!errLinks && Array.isArray(rowsEnlaces) && rowsEnlaces.length > 0) {
+            if (errLinks) {
+                if (this.isNetworkErrorMessage(errLinks.message)) {
+                    networkFailure = networkFailure || errLinks;
+                }
+                console.warn('Error leyendo enlaces desde Supabase:', errLinks.message);
+            } else if (Array.isArray(rowsEnlaces) && rowsEnlaces.length > 0) {
                 const linksObj = this.getJSON(AppConfig.STORAGE_KEYS.LINKS, { ...AppConfig.DEFAULT_LINKS });
                 let linksChanged = false;
 
@@ -289,39 +464,86 @@ class StorageService {
                     updatedAny = true;
                 }
             }
+
+            if (networkFailure) {
+                this.cloudReachable = false;
+                this.lastCloudError = this.formatCloudError(networkFailure);
+                this.notifySyncStatus({ ok: false, reachable: false, error: this.lastCloudError });
+            } else {
+                this.cloudReachable = true;
+                this.lastCloudError = null;
+                this.notifySyncStatus({ ok: true, reachable: true });
+            }
         } catch (error) {
+            this.cloudReachable = false;
+            this.lastCloudError = this.formatCloudError(error);
+            this.notifySyncStatus({ ok: false, reachable: false, error: this.lastCloudError });
             console.warn('Error sincronizando datos desde Supabase:', error);
         }
 
         return updatedAny;
     }
 
+    async ensureAuthenticatedForWrite() {
+        if (!this.supabase) {
+            return { ok: false, error: 'Cliente Supabase no disponible.' };
+        }
+        const hasSession = await this.hasActiveSupabaseSession();
+        if (!hasSession) {
+            const error =
+                'Tu sesión de administrador no está autenticada en Supabase. Cierra sesión e inicia de nuevo con tu contraseña oficial.';
+            this.lastCloudError = error;
+            this.notifySyncStatus({ ok: false, authenticated: false, error });
+            return { ok: false, error };
+        }
+        return { ok: true };
+    }
+
     async syncKeyToCloud(key, value) {
-        if (!this.supabase) return;
+        if (!this.supabase) {
+            return { ok: false, error: 'Cliente Supabase no disponible.' };
+        }
 
         try {
+            let result = { ok: true };
             if (key === AppConfig.STORAGE_KEYS.PROJECTS && Array.isArray(value)) {
-                await this.syncProjectsToCloud(value);
+                result = await this.syncProjectsToCloud(value);
             } else if (key === AppConfig.STORAGE_KEYS.TEXTS && value && typeof value === 'object') {
-                await this.syncTextsToCloud(value);
+                result = await this.syncTextsToCloud(value);
             } else if (key === AppConfig.STORAGE_KEYS.LINKS && value && typeof value === 'object') {
-                await this.syncLinksToCloud(value);
+                result = await this.syncLinksToCloud(value);
             } else if (key === AppConfig.STORAGE_KEYS.CV_META && value && value.url) {
-                await this.syncCvMetaToCloud(value);
+                result = await this.syncCvMetaToCloud(value);
             } else if (key === AppConfig.STORAGE_KEYS.CATEGORIES && Array.isArray(value)) {
-                await this.syncConfigRowToCloud('config.categories', JSON.stringify(value));
+                result = await this.syncConfigRowToCloud('config.categories', JSON.stringify(value));
             } else if (key === AppConfig.STORAGE_KEYS.SOFTWARE && Array.isArray(value)) {
-                await this.syncConfigRowToCloud('config.software_stack', JSON.stringify(value));
+                result = await this.syncConfigRowToCloud('config.software_stack', JSON.stringify(value));
             } else if (key === AppConfig.STORAGE_KEYS.ADMIN_PASSWORD && typeof value === 'string') {
-                await this.syncConfigRowToCloud('config.admin_password', value);
+                result = await this.syncConfigRowToCloud('config.admin_password', value);
             }
+
+            if (!result.ok) {
+                this.lastCloudError = result.error;
+                this.notifySyncStatus({ ok: false, error: result.error });
+            } else {
+                this.cloudReachable = true;
+                this.lastCloudError = null;
+                this.notifySyncStatus({ ok: true, reachable: true, authenticated: true });
+            }
+            return result;
         } catch (error) {
+            const msg = this.formatCloudError(error);
+            this.lastCloudError = msg;
+            this.notifySyncStatus({ ok: false, error: msg });
             console.warn(`Error sincronizando "${key}" hacia Supabase:`, error);
+            return { ok: false, error: msg };
         }
     }
 
     async syncConfigRowToCloud(clave, contenido) {
-        if (!this.supabase) return;
+        const authCheck = await this.ensureAuthenticatedForWrite();
+        if (!authCheck.ok) return authCheck;
+
         const table = this.supabaseConfig.TABLES.TEXTS;
         const { error } = await this.supabase.from(table).upsert(
             [
@@ -335,7 +557,9 @@ class StorageService {
         );
         if (error) {
             console.warn(`Error guardando configuración "${clave}" en Supabase:`, error.message);
+            return { ok: false, error: this.formatCloudError(error) };
         }
+        return { ok: true };
     }
 
     async seedProjectsIfEmpty(defaultProjects) {
@@ -353,58 +577,70 @@ class StorageService {
         }
     }
 
-    async syncProjectsToCloud(projects) {
-        if (!this.supabase) return;
-        const table = this.supabaseConfig.TABLES.PROJECTS;
+    syncProjectsToCloud(projects) {
+        const task = async () => {
+            const authCheck = await this.ensureAuthenticatedForWrite();
+            if (!authCheck.ok) return authCheck;
 
-        const { error: delError } = await this.supabase
-            .from(table)
-            .delete()
-            .neq('titulo', '__never_match__');
+            const table = this.supabaseConfig.TABLES.PROJECTS;
 
-        if (delError) {
-            console.warn('No se pudo actualizar tabla proyectos:', delError.message);
-            return;
-        }
+            const { error: delError } = await this.supabase
+                .from(table)
+                .delete()
+                .neq('titulo', '__never_match__');
 
-        if (projects.length === 0) return;
+            if (delError) {
+                console.warn('No se pudo actualizar tabla proyectos:', delError.message);
+                return { ok: false, error: this.formatCloudError(delError) };
+            }
 
-        const payload = projects.map((proj, index) => {
-            const is2D = proj.type === '2d' || (!proj.model && !proj.embedUrl) || proj.category === '2d';
-            const galleryList =
-                Array.isArray(proj.images) && proj.images.length > 0
-                    ? proj.images
-                    : proj.image
-                    ? [proj.image]
-                    : [];
-            const enlaceVal = is2D
-                ? `2d-gallery:${JSON.stringify(galleryList)}`
-                : proj.embedUrl || '';
+            if (projects.length === 0) return { ok: true };
 
-            return {
-                titulo: proj.name,
-                categoria: proj.category || 'otros',
-                imagen_url: proj.image || galleryList[0] || '',
-                modelo_3d_url: is2D ? '' : (proj.model || ''),
-                enlace_proyecto: enlaceVal,
-                descripcion: proj.description || '',
-                orden: index + 1,
-                activo: true
-            };
-        });
+            const payload = projects.map((proj, index) => {
+                const is2D = proj.type === '2d' || (!proj.model && !proj.embedUrl) || proj.category === '2d';
+                const galleryList =
+                    Array.isArray(proj.images) && proj.images.length > 0
+                        ? proj.images
+                        : proj.image
+                        ? [proj.image]
+                        : [];
+                const enlaceVal = is2D
+                    ? `2d-gallery:${JSON.stringify(galleryList)}`
+                    : proj.embedUrl || '';
 
-        const { error: insError } = await this.supabase.from(table).insert(payload);
-        if (insError) {
-            console.warn('Error insertando proyectos en Supabase:', insError.message);
-        }
+                return {
+                    titulo: proj.name,
+                    categoria: proj.category || 'otros',
+                    imagen_url: proj.image || galleryList[0] || '',
+                    modelo_3d_url: is2D ? '' : (proj.model || ''),
+                    enlace_proyecto: enlaceVal,
+                    descripcion: proj.description || '',
+                    orden: index + 1,
+                    activo: true
+                };
+            });
+
+            const { error: insError } = await this.supabase.from(table).insert(payload);
+            if (insError) {
+                console.warn('Error insertando proyectos en Supabase:', insError.message);
+                return { ok: false, error: this.formatCloudError(insError) };
+            }
+            return { ok: true };
+        };
+
+        const run = this._projectSyncQueue.then(task, task);
+        this._projectSyncQueue = run.catch(() => {});
+        return run;
     }
 
     async syncTextsToCloud(textsMap) {
-        if (!this.supabase) return;
+        const authCheck = await this.ensureAuthenticatedForWrite();
+        if (!authCheck.ok) return authCheck;
+
         const table = this.supabaseConfig.TABLES.TEXTS;
         const entries = Object.entries(textsMap);
 
-        if (entries.length === 0) return;
+        if (entries.length === 0) return { ok: true };
 
         const rows = entries.map(([clave, contenido]) => ({
             clave,
@@ -415,11 +651,30 @@ class StorageService {
         const { error } = await this.supabase.from(table).upsert(rows, { onConflict: 'clave' });
         if (error) {
             console.warn('Error guardando textos en Supabase:', error.message);
+            return { ok: false, error: this.formatCloudError(error) };
         }
+        return { ok: true };
+    }
+
+    async deleteTextsFromCloud(keys) {
+        const authCheck = await this.ensureAuthenticatedForWrite();
+        if (!authCheck.ok) return authCheck;
+
+        if (!Array.isArray(keys) || keys.length === 0) return { ok: true };
+
+        const table = this.supabaseConfig.TABLES.TEXTS;
+        const { error } = await this.supabase.from(table).delete().in('clave', keys);
+        if (error) {
+            console.warn('Error eliminando textos en Supabase:', error.message);
+            return { ok: false, error: this.formatCloudError(error) };
+        }
+        return { ok: true };
     }
 
     async syncLinksToCloud(linksObj) {
-        if (!this.supabase) return;
+        const authCheck = await this.ensureAuthenticatedForWrite();
+        if (!authCheck.ok) return authCheck;
+
         const table = this.supabaseConfig.TABLES.LINKS;
         const rows = [];
 
@@ -436,16 +691,21 @@ class StorageService {
             }
         });
 
-        if (rows.length === 0) return;
+        if (rows.length === 0) return { ok: true };
 
         const { error } = await this.supabase.from(table).upsert(rows, { onConflict: 'clave' });
         if (error) {
             console.warn('Error guardando enlaces en Supabase:', error.message);
+            return { ok: false, error: this.formatCloudError(error) };
         }
+        return { ok: true };
     }
 
     async syncCvMetaToCloud(meta) {
-        if (!this.supabase || !meta?.url) return;
+        if (!meta?.url) return { ok: false, error: 'URL de CV vacía.' };
+        const authCheck = await this.ensureAuthenticatedForWrite();
+        if (!authCheck.ok) return authCheck;
+
         const table = this.supabaseConfig.TABLES.LINKS;
         const { error } = await this.supabase.from(table).upsert(
             [
@@ -462,7 +722,9 @@ class StorageService {
         );
         if (error) {
             console.warn('Error sincronizando enlace de CV en Supabase:', error.message);
+            return { ok: false, error: this.formatCloudError(error) };
         }
+        return { ok: true };
     }
 
     readFileAsDataUrl(file) {
@@ -479,41 +741,57 @@ class StorageService {
     }
 
     async uploadAssetToCloud(file, folder = 'proyectos') {
+        this.lastUploadError = null;
         if (!file) return null;
         if (!this.supabase) {
             return file.type?.startsWith('image/') ? this.readFileAsDataUrl(file) : null;
         }
+
+        const authCheck = await this.ensureAuthenticatedForWrite();
+        if (!authCheck.ok) {
+            this.lastUploadError = authCheck.error;
+            return null;
+        }
+
         const bucket = this.supabaseConfig.BUCKET;
         const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
         const filePath = `${folder}/${Date.now()}_${safeName}`;
 
-        const { error: uploadError } = await this.supabase.storage
-            .from(bucket)
-            .upload(filePath, file, {
-                cacheControl: '3600',
-                upsert: true,
-                contentType: file.type || 'application/octet-stream'
-            });
+        try {
+            const { error: uploadError } = await this.supabase.storage
+                .from(bucket)
+                .upload(filePath, file, {
+                    cacheControl: '3600',
+                    upsert: true,
+                    contentType: file.type || 'application/octet-stream'
+                });
 
-        if (uploadError) {
-            console.warn(`No se pudo subir el archivo a Supabase Storage (${folder}):`, uploadError.message);
-            if (file.type && file.type.startsWith('image/')) {
-                return this.readFileAsDataUrl(file);
+            if (uploadError) {
+                this.lastUploadError = this.formatCloudError(uploadError);
+                console.warn(`No se pudo subir el archivo a Supabase Storage (${folder}):`, uploadError.message);
+                return null;
             }
+
+            const { data } = this.supabase.storage.from(bucket).getPublicUrl(filePath);
+            return data?.publicUrl || null;
+        } catch (err) {
+            this.lastUploadError = this.formatCloudError(err);
+            console.warn(`Error de red subiendo archivo a Supabase Storage (${folder}):`, err);
             return null;
         }
-
-        const { data } = this.supabase.storage.from(bucket).getPublicUrl(filePath);
-        return data?.publicUrl || null;
     }
 
     async uploadCvToCloud(file) {
         const publicUrl = await this.uploadAssetToCloud(file, 'cv');
         if (publicUrl) {
-            await this.syncCvMetaToCloud({
+            const syncRes = await this.syncCvMetaToCloud({
                 fileName: file.name,
                 url: publicUrl
             });
+            if (!syncRes.ok) {
+                this.lastUploadError = syncRes.error;
+                return null;
+            }
         }
         return publicUrl;
     }

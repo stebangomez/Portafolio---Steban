@@ -80,8 +80,8 @@ class ProjectManager {
         return stored;
     }
 
-    saveCategories(categories) {
-        this.storage.setJSON(this.categoriesKey, categories);
+    async saveCategories(categories) {
+        return this.storage.setJSONAsync(this.categoriesKey, categories);
     }
 
     getCategoryLabel(slug) {
@@ -90,7 +90,7 @@ class ProjectManager {
         return found ? found.label : slug;
     }
 
-    addCategory(rawLabel) {
+    async addCategory(rawLabel) {
         const label = (rawLabel || '').trim();
         if (!label) return false;
 
@@ -107,13 +107,17 @@ class ProjectManager {
         }
 
         categories.push({ slug, label });
-        this.saveCategories(categories);
+        const res = await this.saveCategories(categories);
         this.renderCategoriesUI();
-        this.notifier.show(`Categoría "${label}" agregada.`);
+        if (res.cloudOk) {
+            this.notifier.show(`Categoría "${label}" guardada en la nube.`);
+        } else {
+            this.notifier.showError(`No se pudo guardar la categoría en la nube: ${res.error || 'Error de conexión.'}`);
+        }
         return true;
     }
 
-    deleteCategory(slug) {
+    async deleteCategory(slug) {
         const categories = this.loadCategories();
         const target = categories.find((c) => c.slug === slug);
         if (!target) return;
@@ -128,7 +132,7 @@ class ProjectManager {
         }
 
         const updated = categories.filter((c) => c.slug !== slug);
-        this.saveCategories(updated);
+        const res = await this.saveCategories(updated);
 
         if (this.activeFilter === slug) {
             this.activeFilter = 'todas';
@@ -136,7 +140,11 @@ class ProjectManager {
 
         this.renderCategoriesUI();
         this.applyFilter(this.activeFilter);
-        this.notifier.show(`Categoría "${target.label}" eliminada.`);
+        if (res.cloudOk) {
+            this.notifier.show(`Categoría "${target.label}" eliminada en la nube.`);
+        } else {
+            this.notifier.showError(`No se pudo eliminar la categoría en la nube: ${res.error || 'Error de conexión.'}`);
+        }
     }
 
     renderCategoriesUI() {
@@ -244,10 +252,10 @@ class ProjectManager {
 
     bindCategoryEvents() {
         if (!this.categoryForm) return;
-        this.categoryForm.addEventListener('submit', (event) => {
+        this.categoryForm.addEventListener('submit', async (event) => {
             event.preventDefault();
             if (!this.newCategoryInput) return;
-            const added = this.addCategory(this.newCategoryInput.value);
+            const added = await this.addCategory(this.newCategoryInput.value);
             if (added) {
                 this.newCategoryInput.value = '';
             }
@@ -289,24 +297,28 @@ class ProjectManager {
         return stored;
     }
 
-    saveProjects(projects) {
-        this.storage.setJSON(this.storageKey, projects);
+    async saveProjects(projects) {
+        return this.storage.setJSONAsync(this.storageKey, projects);
     }
 
-    updateProjectDescription(projectName, newDescription) {
+    async updateProjectDescription(projectName, newDescription) {
         const projects = this.loadProjects();
         const index = projects.findIndex((p) => p.name === projectName);
         if (index < 0) return;
 
         projects[index].description = newDescription;
-        this.saveProjects(projects);
+        const res = await this.saveProjects(projects);
         this.modalViewer.updateDescriptionView(projects[index]);
         this.renderProjects(projects);
         this.applyFilter(this.getActiveFilter());
-        this.notifier.show('Descripción del proyecto actualizada.');
+        if (res.cloudOk) {
+            this.notifier.show('Descripción guardada en la nube.');
+        } else {
+            this.notifier.showError(`No se pudo guardar la descripción en la nube: ${res.error || 'Error de conexión.'}`);
+        }
     }
 
-    updateProjectGallery(projectName, newImages) {
+    async updateProjectGallery(projectName, newImages) {
         const projects = this.loadProjects();
         const index = projects.findIndex((p) => p.name === projectName);
         if (index < 0) return;
@@ -316,10 +328,14 @@ class ProjectManager {
         if (!projects[index].image && newImages.length > 0) {
             projects[index].image = newImages[0];
         }
-        this.saveProjects(projects);
+        const res = await this.saveProjects(projects);
         this.renderProjects(projects);
         this.applyFilter(this.getActiveFilter());
-        this.notifier.show(`Slider 2D actualizado (${newImages.length} ${newImages.length === 1 ? 'imagen' : 'imágenes'}).`);
+        if (res.cloudOk) {
+            this.notifier.show(`Slider 2D guardado en la nube (${newImages.length} ${newImages.length === 1 ? 'imagen' : 'imágenes'}).`);
+        } else {
+            this.notifier.showError(`No se pudo guardar el slider en la nube: ${res.error || 'Error de conexión.'}`);
+        }
     }
 
     async uploadMultipleImages(files) {
@@ -336,7 +352,9 @@ class ProjectManager {
         if (uploaded.length > 0) {
             this.notifier.show(`${uploaded.length} ${uploaded.length === 1 ? 'imagen agregada' : 'imágenes agregadas'} al slider.`);
         } else {
-            alert('No se pudieron procesar las imágenes seleccionadas.');
+            alert(
+                `No se pudieron subir las imágenes a Supabase Storage.\n\n${this.storage.lastUploadError || 'Verifica tu conexión y sesión de administrador.'}`
+            );
         }
         return uploaded;
     }
@@ -506,7 +524,9 @@ class ProjectManager {
                     }
                     this.notifier.show('Imagen de portada lista.');
                 } else {
-                    alert('No se pudo subir la imagen de portada.');
+                    alert(
+                        `No se pudo subir la imagen de portada a Supabase.\n\n${this.storage.lastUploadError || 'Verifica tu conexión y sesión de administrador.'}`
+                    );
                 }
             });
         }
@@ -576,14 +596,16 @@ class ProjectManager {
                     modelInput.value = url;
                     this.notifier.show('Modelo 3D subido correctamente.');
                 } else {
-                    alert('No se pudo subir el modelo 3D a Supabase Storage.');
+                    alert(
+                        `No se pudo subir el modelo 3D a Supabase Storage.\n\n${this.storage.lastUploadError || 'Verifica tu conexión y sesión de administrador.'}`
+                    );
                 }
             });
         }
 
         if (!this.projectForm) return;
 
-        this.projectForm.addEventListener('submit', (event) => {
+        this.projectForm.addEventListener('submit', async (event) => {
             event.preventDefault();
             const projectName = document.getElementById('project-name')?.value.trim() || '';
             const projectCategory = document.getElementById('project-category')?.value || 'otros';
@@ -629,6 +651,7 @@ class ProjectManager {
 
             const projects = this.loadProjects();
             const editingName = this.projectForm.dataset.editingId;
+            let successMsg = '';
 
             if (editingName) {
                 const index = projects.findIndex((project) => project.name === editingName);
@@ -652,7 +675,7 @@ class ProjectManager {
                         description: projectDescription
                     };
                 }
-                this.notifier.show('Proyecto actualizado correctamente.');
+                successMsg = 'Proyecto actualizado en la nube correctamente.';
             } else {
                 projects.unshift({
                     name: projectName,
@@ -665,13 +688,33 @@ class ProjectManager {
                     embedUrl,
                     description: projectDescription
                 });
-                this.notifier.show(`Nuevo proyecto ${projectType.toUpperCase()} agregado.`);
+                successMsg = `Nuevo proyecto ${projectType.toUpperCase()} guardado en la nube.`;
             }
 
-            this.saveProjects(projects);
+            const originalSubmitText = this.submitBtn?.textContent;
+            if (this.submitBtn) {
+                this.submitBtn.disabled = true;
+                this.submitBtn.textContent = 'Guardando en la nube...';
+            }
+
+            const res = await this.saveProjects(projects);
+
+            if (this.submitBtn) {
+                this.submitBtn.disabled = false;
+                if (originalSubmitText) this.submitBtn.textContent = originalSubmitText;
+            }
+
             this.renderProjects(projects);
             this.applyFilter(this.getActiveFilter());
-            this.resetFormEditingState();
+
+            if (res.cloudOk) {
+                this.notifier.show(successMsg);
+                this.resetFormEditingState();
+            } else {
+                this.notifier.showError(
+                    `No se pudo guardar el proyecto en Supabase: ${res.error || 'Error de conexión.'}`
+                );
+            }
         });
     }
 
@@ -719,16 +762,20 @@ class ProjectManager {
         document.getElementById('project-name').focus();
     }
 
-    deleteProject(projectName) {
+    async deleteProject(projectName) {
         if (!confirm(`¿Seguro que deseas eliminar el proyecto "${projectName}"?`)) {
             return;
         }
         const projectsList = this.loadProjects();
         const updated = projectsList.filter((item) => item.name !== projectName);
-        this.saveProjects(updated);
+        const res = await this.saveProjects(updated);
         this.renderProjects(updated);
         this.applyFilter(this.getActiveFilter());
-        this.notifier.show('Proyecto eliminado.');
+        if (res.cloudOk) {
+            this.notifier.show('Proyecto eliminado en la nube.');
+        } else {
+            this.notifier.showError(`No se pudo eliminar el proyecto en la nube: ${res.error || 'Error de conexión.'}`);
+        }
     }
 
     renderProjects(projects) {

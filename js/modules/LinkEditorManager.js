@@ -28,8 +28,8 @@ class LinkEditorManager {
         };
     }
 
-    saveLinks(linksData) {
-        this.storage.setJSON(this.storageKey, linksData);
+    async saveLinks(linksData) {
+        return this.storage.setJSONAsync(this.storageKey, linksData);
     }
 
     tagContactAndSocialLinks() {
@@ -105,7 +105,7 @@ class LinkEditorManager {
         const linksForm = document.getElementById('links-form');
         if (!linksForm) return;
 
-        linksForm.addEventListener('submit', (event) => {
+        linksForm.addEventListener('submit', async (event) => {
             event.preventDefault();
             const current = this.loadLinks();
 
@@ -131,9 +131,13 @@ class LinkEditorManager {
                 }
             };
 
-            this.saveLinks(updated);
+            const res = await this.saveLinks(updated);
             this.applyLinksToDOM();
-            this.notifier.show('Enlaces de contacto e Instagram actualizados.');
+            if (res.cloudOk) {
+                this.notifier.show('Enlaces de contacto e Instagram guardados en la nube.');
+            } else {
+                this.notifier.showError(`No se pudieron guardar los enlaces en la nube: ${res.error || 'Error de conexión.'}`);
+            }
         });
     }
 
@@ -165,7 +169,7 @@ class LinkEditorManager {
 
         document.getElementById('close-link-popover')?.addEventListener('click', () => this.closePopover());
 
-        document.getElementById('save-link-popover')?.addEventListener('click', () => {
+        document.getElementById('save-link-popover')?.addEventListener('click', async () => {
             if (!this.activeLinkKey) return;
             const links = this.loadLinks();
             const newText = document.getElementById('popover-link-text')?.value.trim() || '';
@@ -179,10 +183,14 @@ class LinkEditorManager {
                 links[this.activeLinkKey].href = this.normalizeHref(newHref, isEmail);
             }
 
-            this.saveLinks(links);
+            const res = await this.saveLinks(links);
             this.applyLinksToDOM();
             this.closePopover();
-            this.notifier.show('Enlace actualizado correctamente.');
+            if (res.cloudOk) {
+                this.notifier.show('Enlace guardado en la nube.');
+            } else {
+                this.notifier.showError(`No se pudo guardar el enlace en la nube: ${res.error || 'Error de conexión.'}`);
+            }
         });
 
         document.addEventListener('click', (event) => {

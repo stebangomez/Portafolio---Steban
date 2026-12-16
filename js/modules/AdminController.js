@@ -49,9 +49,27 @@ class AdminController {
         this.floatingBar = this.createFloatingBar();
         this.bindEvents();
 
+        this.storage.onSyncStatusChange?.((status) => {
+            this.updateCloudStatusIndicator(status);
+        });
+
         const wasActive = this.storage.getSession(this.sessionKey) === 'true';
         this.setAdminMode(wasActive);
         this.closeModal();
+
+        // Validar que la sesión real en Supabase Auth siga activa (evita modo admin fantasma)
+        if (wasActive && this.storage.supabase) {
+            this.storage.hasActiveSupabaseSession().then((hasSession) => {
+                if (!hasSession) {
+                    this.setAdminMode(false);
+                    this.notifier.showWarning(
+                        'Tu sesión en la nube expiró o no está autenticada. Inicia sesión de nuevo para guardar cambios.'
+                    );
+                } else {
+                    this.updateCloudStatusIndicator({ ok: true, authenticated: true });
+                }
+            });
+        }
 
         // Detectar si el cliente abrió el enlace de recuperación enviado a su correo
         this.storage.onPasswordRecovery?.(() => {
@@ -60,6 +78,22 @@ class AdminController {
 
         if (window.location.hash && window.location.hash.includes('type=recovery')) {
             setTimeout(() => this.openRecoveryResetModal(), 400);
+        }
+    }
+
+    updateCloudStatusIndicator(status) {
+        const dot = document.getElementById('admin-status-dot');
+        const text = document.getElementById('admin-status-text');
+        if (!dot || !text) return;
+
+        if (status && status.ok === false) {
+            dot.classList.add('offline');
+            text.innerHTML =
+                '<strong>Sin sincronización en la nube:</strong> ' +
+                (status.error || 'Revisa tu conexión o el estado de Supabase.');
+        } else {
+            dot.classList.remove('offline');
+            text.innerHTML = '<strong>Modo Admin (Nube conectada):</strong> Haz clic en cualquier texto o enlace para editarlo';
         }
     }
 
@@ -74,8 +108,8 @@ class AdminController {
         bar.className = 'admin-floating-bar hidden';
         bar.innerHTML = `
             <div class="admin-floating-status">
-                <span class="admin-status-dot"></span>
-                <span><strong>Modo Admin:</strong> Haz clic en cualquier texto o enlace para editarlo</span>
+                <span id="admin-status-dot" class="admin-status-dot"></span>
+                <span id="admin-status-text"><strong>Modo Admin (Nube conectada):</strong> Haz clic en cualquier texto o enlace para editarlo</span>
             </div>
             <div class="admin-floating-actions">
                 <button type="button" id="floating-save-texts-btn" class="btn-primary admin-floating-btn">Guardar cambios</button>
@@ -85,8 +119,8 @@ class AdminController {
         `;
         document.body.appendChild(bar);
 
-        document.getElementById('floating-save-texts-btn')?.addEventListener('click', () => {
-            this.textEditorManager.saveAll(true);
+        document.getElementById('floating-save-texts-btn')?.addEventListener('click', async () => {
+            await this.textEditorManager.saveAll(true);
         });
 
         document.getElementById('floating-cv-btn')?.addEventListener('click', () => {
@@ -101,13 +135,22 @@ class AdminController {
         });
 
         document.getElementById('floating-logout-btn')?.addEventListener('click', async () => {
-            this.textEditorManager.saveAll(false);
-            await this.storage.signOutAdmin?.();
-            this.setAdminMode(false);
-            this.notifier.show('Sesión de administrador cerrada.');
+            await this.performLogout();
         });
 
         return bar;
+    }
+
+    async performLogout() {
+        const saveRes = await this.textEditorManager.saveAll(false);
+        await this.storage.flushCloudSyncs?.();
+        await this.storage.signOutAdmin?.();
+        this.setAdminMode(false);
+        if (saveRes && saveRes.cloudOk === false) {
+            this.notifier.showWarning('Sesión cerrada. Algunos cambios recientes no se pudieron sincronizar con la nube.');
+        } else {
+            this.notifier.show('Sesión de administrador cerrada.');
+        }
     }
 
     showModalSubView(viewName) {
@@ -240,17 +283,24 @@ class AdminController {
                 const newVal = newInput?.value?.trim() || '';
                 const confirmVal = confirmInput?.value?.trim() || '';
 
-                const effectivePassword = this.storage.getEffectiveAdminPassword();
-                if (currentVal !== effectivePassword) {
-                    alert('La contraseña actual ingresada no es correcta.');
-                    return;
-                }
                 if (newVal.length < 6) {
                     alert('La nueva contraseña debe tener al menos 6 caracteres.');
                     return;
                 }
                 if (newVal !== confirmVal) {
                     alert('La nueva contraseña y su confirmación no coinciden.');
+                    return;
+                }
+
+                // Verificar contraseña actual directamente contra Supabase Auth
+                const email = AppConfig.SUPABASE?.ADMIN_EMAIL || 'portafolio.stebangomez@gmail.com';
+                const checkAuth = await this.storage.signInAdmin(email, currentVal);
+                if (!checkAuth.ok) {
+                    alert(
+                        checkAuth.isNetworkError
+                            ? this.storage.formatCloudError(checkAuth.error)
+                            : 'La contraseña actual ingresada no es correcta.'
+                    );
                     return;
                 }
 
@@ -266,10 +316,7 @@ class AdminController {
 
         if (this.logoutPrivilegedBtn) {
             this.logoutPrivilegedBtn.addEventListener('click', async () => {
-                this.textEditorManager.saveAll(false);
-                await this.storage.signOutAdmin?.();
-                this.setAdminMode(false);
-                this.notifier.show('Sesión de administrador cerrada.');
+                await this.performLogout();
             });
         }
     }
@@ -277,34 +324,122 @@ class AdminController {
     async attemptLogin() {
         if (!this.privilegedPassword) return;
         const password = this.privilegedPassword.value;
-        const email = AppConfig.SUPABASE?.ADMIN_EMAIL || 'portafolio.stebangomez@gmail.com';
-        const effectivePassword = this.storage.getEffectiveAdminPassword();
-
-        // 1. Verificar contra la contraseña vigente sincronizada en la nube (o por defecto hasta que se cambie)
-        if (password === effectivePassword) {
-            // Intentar iniciar sesión silenciosamente en Supabase Auth
-            await this.storage.signInAdmin?.(email, password);
-            this.setAdminMode(true);
-            this.closeModal();
-            this.notifier.show('Modo Admin activado.');
-            await this.storage.seedProjectsIfEmpty?.(this.projectManager.loadProjects());
+        if (!password) {
+            alert('Ingresa la contraseña de administrador.');
             return;
         }
 
-        // 2. Verificar directamente contra Supabase Auth (por si se cambió por correo)
-        if (typeof this.storage.signInAdmin === 'function') {
-            const authResult = await this.storage.signInAdmin(email, password);
-            if (authResult.ok) {
-                this.storage.setJSON(AppConfig.STORAGE_KEYS.ADMIN_PASSWORD, password, { syncCloud: true });
-                this.setAdminMode(true);
-                this.closeModal();
-                this.notifier.show('Modo Admin (Supabase Cloud) activado.');
-                await this.storage.seedProjectsIfEmpty?.(this.projectManager.loadProjects());
-                return;
-            }
+        const email = AppConfig.SUPABASE?.ADMIN_EMAIL || 'portafolio.stebangomez@gmail.com';
+        const btn = this.accessPrivilegedBtn;
+        const originalText = btn?.textContent || 'Entrar';
+        if (btn) {
+            btn.disabled = true;
+            btn.textContent = 'Verificando...';
         }
 
-        alert('Contraseña incorrecta.');
+        try {
+            // Autenticación obligatoria contra Supabase Auth para garantizar permisos de escritura en la nube
+            if (this.storage.supabase && typeof this.storage.signInAdmin === 'function') {
+                const authResult = await this.storage.signInAdmin(email, password);
+                if (authResult.ok) {
+                    this.storage.setJSON(AppConfig.STORAGE_KEYS.ADMIN_PASSWORD, password, { syncCloud: false });
+                    this.setAdminMode(true);
+                    this.updateCloudStatusIndicator({ ok: true, authenticated: true });
+                    this.closeModal();
+                    this.notifier.show('Modo Admin (Supabase Cloud) activado.');
+                    await this.storage.seedProjectsIfEmpty?.(this.projectManager.loadProjects());
+                    return;
+                }
+
+                if (authResult.isNetworkError) {
+                    if (btn) btn.textContent = 'Despertando servidor...';
+                    const wake = await this.storage.wakeCloudProject?.();
+
+                    if (wake?.status === 'active') {
+                        const retry = await this.storage.signInAdmin(email, password);
+                        if (retry.ok) {
+                            this.storage.setJSON(AppConfig.STORAGE_KEYS.ADMIN_PASSWORD, password, { syncCloud: false });
+                            this.setAdminMode(true);
+                            this.updateCloudStatusIndicator({ ok: true, authenticated: true });
+                            this.closeModal();
+                            this.notifier.show('Modo Admin (Supabase Cloud) activado.');
+                            await this.storage.seedProjectsIfEmpty?.(this.projectManager.loadProjects());
+                            return;
+                        }
+                    }
+
+                    if (wake?.status === 'restoring') {
+                        this.notifier.showWarning(
+                            'Supabase estaba pausado y se está reactivando automáticamente. Esperando a que encienda...',
+                            15000
+                        );
+
+                        // Esperar automáticamente hasta 2 minutos (12 intentos de 10s) para iniciar sesión apenas encienda
+                        for (let attempt = 1; attempt <= 12; attempt++) {
+                            if (btn) btn.textContent = `Encendiendo nube (${attempt * 10}s)...`;
+                            await new Promise((resolve) => setTimeout(resolve, 10000));
+                            const retry = await this.storage.signInAdmin(email, password);
+                            if (retry.ok) {
+                                this.storage.setJSON(AppConfig.STORAGE_KEYS.ADMIN_PASSWORD, password, { syncCloud: false });
+                                this.setAdminMode(true);
+                                this.updateCloudStatusIndicator({ ok: true, authenticated: true });
+                                this.closeModal();
+                                this.notifier.show('Supabase reactivado. Modo Admin (Cloud) activado.');
+                                await this.storage.seedProjectsIfEmpty?.(this.projectManager.loadProjects());
+                                return;
+                            }
+                            if (!retry.isNetworkError) {
+                                alert(
+                                    password === this.defaultPassword
+                                        ? 'Supabase ya encendió, pero "steban2026" no es la contraseña oficial de Supabase Auth. Usa tu contraseña oficial.'
+                                        : 'Supabase ya encendió, pero la contraseña ingresada es incorrecta.'
+                                );
+                                return;
+                            }
+                        }
+
+                        alert(
+                            'Supabase sigue terminando de encenderse.\n\nEspera 1 minuto más y vuelve a pulsar "Entrar".'
+                        );
+                        return;
+                    }
+
+                    alert(
+                        'No se pudo conectar con Supabase.\n\n' +
+                        (wake?.message ||
+                            'Es posible que el proyecto de Supabase esté pausado por inactividad o no haya conexión a internet. Reactiva el proyecto en supabase.com/dashboard para poder guardar cambios en la web.')
+                    );
+                    return;
+                }
+
+                if (password === this.defaultPassword) {
+                    alert(
+                        'La contraseña inicial "steban2026" no está autorizada para guardar en Supabase.\n\n' +
+                        'Ingresa con la contraseña oficial de administrador configurada en Supabase (o usa "¿Olvidaste tu contraseña?" para restablecerla por correo).'
+                    );
+                    return;
+                }
+
+                alert('Contraseña incorrecta.');
+                return;
+            }
+
+            // Respaldo solo si la app se ejecuta sin cliente Supabase
+            const effectivePassword = this.storage.getEffectiveAdminPassword();
+            if (password === effectivePassword) {
+                this.setAdminMode(true);
+                this.closeModal();
+                this.notifier.showWarning('Modo Admin local activado (sin conexión a Supabase).');
+                return;
+            }
+
+            alert('Contraseña incorrecta.');
+        } finally {
+            if (btn) {
+                btn.disabled = false;
+                btn.textContent = originalText;
+            }
+        }
     }
 
     openModal() {
@@ -313,6 +448,18 @@ class AdminController {
         this.privilegedModal.classList.remove('hidden');
         this.privilegedModal.setAttribute('aria-hidden', 'false');
         this.privilegedPassword?.focus();
+
+        // Si Supabase estaba caído/pausado al cargar la página, intentar despertarlo en segundo plano apenas abre el modal Admin
+        if (this.storage.cloudReachable === false) {
+            this.storage.wakeCloudProject?.().then((wake) => {
+                if (wake?.status === 'restoring') {
+                    this.notifier.showWarning(
+                        'Despertando el servidor de Supabase automáticamente… espera ~1–2 minutos antes de entrar.',
+                        8000
+                    );
+                }
+            });
+        }
     }
 
     closeModal() {

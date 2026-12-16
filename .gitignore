@@ -1,0 +1,4 @@
+# Evitar subir credenciales en texto plano al repositorio público
+docs/GUIA_DE_USUARIO.md
+.DS_Store
+Thumbs.db

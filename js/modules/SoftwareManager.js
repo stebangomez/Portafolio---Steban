@@ -25,8 +25,8 @@ class SoftwareManager {
         return stored;
     }
 
-    saveSoftware(list) {
-        this.storage.setJSON(this.storageKey, list);
+    async saveSoftware(list) {
+        return this.storage.setJSONAsync(this.storageKey, list);
     }
 
     slugifyId(text) {
@@ -41,7 +41,7 @@ class SoftwareManager {
         );
     }
 
-    addSoftware({ name, color = 'cyan', description = '' }) {
+    async addSoftware({ name, color = 'cyan', description = '' }) {
         const cleanName = (name || '').trim();
         if (!cleanName) {
             alert('Ingresa el nombre del software o herramienta.');
@@ -64,13 +64,17 @@ class SoftwareManager {
                 'Herramienta especializada para diseño, modelado 3D y desarrollo de material POP para retail.'
         });
 
-        this.saveSoftware(list);
+        const res = await this.saveSoftware(list);
         this.render();
-        this.notifier.show(`"${cleanName}" agregado al Stack de Software.`);
+        if (res.cloudOk) {
+            this.notifier.show(`"${cleanName}" agregado al Stack en la nube.`);
+        } else {
+            this.notifier.showError(`No se pudo guardar "${cleanName}" en la nube: ${res.error || 'Error de conexión.'}`);
+        }
         return true;
     }
 
-    deleteSoftware(id) {
+    async deleteSoftware(id) {
         const list = this.loadSoftware();
         const target = list.find((item) => item.id === id);
         if (!target) return;
@@ -85,32 +89,36 @@ class SoftwareManager {
         }
 
         const updated = list.filter((item) => item.id !== id);
-        this.saveSoftware(updated);
+        const res = await this.saveSoftware(updated);
         this.render();
-        this.notifier.show(`"${target.name}" eliminado del Stack.`);
+        if (res.cloudOk) {
+            this.notifier.show(`"${target.name}" eliminado del Stack en la nube.`);
+        } else {
+            this.notifier.showError(`No se pudo eliminar en la nube: ${res.error || 'Error de conexión.'}`);
+        }
     }
 
-    updateSoftwareItem(id, changes) {
+    async updateSoftwareItem(id, changes) {
         const list = this.loadSoftware();
         const index = list.findIndex((item) => item.id === id);
-        if (index < 0) return;
+        if (index < 0) return { cloudOk: false };
 
         list[index] = {
             ...list[index],
             ...changes
         };
-        this.saveSoftware(list);
+        return this.saveSoftware(list);
     }
 
     bindFormEvents() {
         if (!this.softwareForm) return;
-        this.softwareForm.addEventListener('submit', (event) => {
+        this.softwareForm.addEventListener('submit', async (event) => {
             event.preventDefault();
             const nameInput = document.getElementById('software-name');
             const colorSelect = document.getElementById('software-color');
             const descInput = document.getElementById('software-description');
 
-            const added = this.addSoftware({
+            const added = await this.addSoftware({
                 name: nameInput?.value || '',
                 color: colorSelect?.value || 'cyan',
                 description: descInput?.value || ''
@@ -142,11 +150,15 @@ class SoftwareManager {
                     nameSpan.setAttribute('contenteditable', 'true');
                     nameSpan.classList.add('admin-editable-element');
                     nameSpan.title = 'Haz clic para editar el nombre de este software';
-                    nameSpan.addEventListener('blur', () => {
+                    nameSpan.addEventListener('blur', async () => {
                         const newName = nameSpan.textContent.trim();
                         if (newName && newName !== item.name) {
-                            this.updateSoftwareItem(item.id, { name: newName });
-                            this.notifier.show('Nombre de software actualizado.');
+                            const res = await this.updateSoftwareItem(item.id, { name: newName });
+                            if (res.cloudOk) {
+                                this.notifier.show('Nombre de software guardado en la nube.');
+                            } else {
+                                this.notifier.showError(`Error al guardar software en la nube: ${res.error || 'Error de conexión.'}`);
+                            }
                         }
                     });
                 }
@@ -215,21 +227,29 @@ class SoftwareManager {
                 if (this.isAdminActive) {
                     title.setAttribute('contenteditable', 'true');
                     title.classList.add('admin-editable-element');
-                    title.addEventListener('blur', () => {
+                    title.addEventListener('blur', async () => {
                         const newName = title.textContent.trim();
                         if (newName && newName !== item.name) {
-                            this.updateSoftwareItem(item.id, { name: newName });
-                            this.notifier.show('Software actualizado.');
+                            const res = await this.updateSoftwareItem(item.id, { name: newName });
+                            if (res.cloudOk) {
+                                this.notifier.show('Software guardado en la nube.');
+                            } else {
+                                this.notifier.showError(`Error al guardar software en la nube: ${res.error || 'Error de conexión.'}`);
+                            }
                         }
                     });
 
                     desc.setAttribute('contenteditable', 'true');
                     desc.classList.add('admin-editable-element');
-                    desc.addEventListener('blur', () => {
+                    desc.addEventListener('blur', async () => {
                         const newDesc = desc.textContent.trim();
                         if (newDesc !== item.description) {
-                            this.updateSoftwareItem(item.id, { description: newDesc });
-                            this.notifier.show('Descripción de software actualizada.');
+                            const res = await this.updateSoftwareItem(item.id, { description: newDesc });
+                            if (res.cloudOk) {
+                                this.notifier.show('Descripción de software guardada en la nube.');
+                            } else {
+                                this.notifier.showError(`Error al guardar descripción en la nube: ${res.error || 'Error de conexión.'}`);
+                            }
                         }
                     });
                 }

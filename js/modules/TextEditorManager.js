@@ -111,7 +111,7 @@ class TextEditorManager {
         }
     }
 
-    saveAll(showNotification = true) {
+    async saveAll(showNotification = true) {
         const saved = this.storage.getJSON(this.storageKey, {});
         const editables = document.querySelectorAll('[data-editable-key]');
 
@@ -122,18 +122,27 @@ class TextEditorManager {
             }
         });
 
-        const ok = this.storage.setJSON(this.storageKey, saved);
-        if (ok && showNotification) {
-            this.notifier.show('Cambios de texto guardados correctamente.');
+        const res = await this.storage.setJSONAsync(this.storageKey, saved);
+        if (res.cloudOk) {
+            if (showNotification) {
+                this.notifier.show('Cambios de texto guardados en la nube.');
+            }
+        } else {
+            this.notifier.showError(
+                `No se pudieron guardar los textos en la nube: ${res.error || 'Error de conexión.'}`
+            );
         }
+        return res;
     }
 
-    resetAll() {
+    async resetAll() {
         if (!confirm('¿Deseas restaurar todos los textos de esta página a su versión original?')) {
             return;
         }
         const saved = this.storage.getJSON(this.storageKey, {});
+        const deletedKeys = [];
         this.originalTextsMap.forEach((originalHtml, key) => {
+            deletedKeys.push(key);
             delete saved[key];
             const el = document.querySelector(`[data-editable-key="${CSS.escape(key)}"]`);
             if (el) {
@@ -141,8 +150,15 @@ class TextEditorManager {
             }
         });
 
-        this.storage.setJSON(this.storageKey, saved);
-        this.notifier.show('Textos restaurados a su versión original.');
+        this.storage.setJSON(this.storageKey, saved, { syncCloud: false });
+        const delRes = await this.storage.deleteTextsFromCloud(deletedKeys);
+        if (delRes.ok) {
+            this.notifier.show('Textos restaurados a su versión original en la nube.');
+        } else {
+            this.notifier.showError(
+                `Textos restaurados solo localmente; falló la sincronización: ${delRes.error || 'Error de conexión.'}`
+            );
+        }
     }
 
     refreshFromStorage() {

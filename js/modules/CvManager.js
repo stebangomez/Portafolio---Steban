@@ -59,14 +59,20 @@ class CvManager {
                 }
 
                 if (urlValue) {
-                    this.storage.setJSON(this.metaKey, {
+                    const res = await this.storage.setJSONAsync(this.metaKey, {
                         type: 'url',
                         url: urlValue,
                         fileName: urlValue.split('/').pop() || 'Hoja_de_Vida_Steban_Gomez.pdf',
                         updatedAt: new Date().toISOString()
                     });
                     this.updateStatusUI();
-                    this.notifier.show('Enlace de Hoja de Vida actualizado correctamente.');
+                    if (res.cloudOk) {
+                        this.notifier.show('Enlace de Hoja de Vida guardado en la nube.');
+                    } else {
+                        this.notifier.showError(
+                            `No se pudo guardar el enlace del CV en la nube: ${res.error || 'Error de conexión.'}`
+                        );
+                    }
                     return;
                 }
 
@@ -158,7 +164,13 @@ class CvManager {
         }
 
         this.updateStatusUI();
-        this.notifier.show(`Hoja de Vida actualizada: ${file.name}`);
+        if (this.storage.supabase) {
+            this.notifier.showError(
+                `No se pudo subir el CV a la nube (${this.storage.lastUploadError || 'error de conexión'}). Solo quedó guardado localmente en este navegador.`
+            );
+        } else {
+            this.notifier.show(`Hoja de Vida actualizada: ${file.name}`);
+        }
     }
 
     async handleDownload(event) {

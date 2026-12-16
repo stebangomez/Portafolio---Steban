@@ -1,0 +1,23 @@
+name: Supabase Keep-Alive
+
+on:
+  schedule:
+    # Ejecuta cada 3 días a las 12:00 UTC para evitar que Supabase Free Tier pause el proyecto por inactividad
+    - cron: '0 12 */3 * *'
+  workflow_dispatch:
+
+jobs:
+  ping-supabase:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Ping Supabase REST API
+        run: |
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+            "https://cnokksazuhbyobcjhypz.supabase.co/rest/v1/proyectos?select=id&limit=1" \
+            -H "apikey: sb_publishable_l35fK9_W9r9camI0YntIyg_4kK7J9jZ" \
+            -H "Authorization: Bearer sb_publishable_l35fK9_W9r9camI0YntIyg_4kK7J9jZ")
+          echo "HTTP status: $STATUS"
+          if [ "$STATUS" -lt 200 ] || [ "$STATUS" -ge 300 ]; then
+            echo "Error: Supabase no respondió correctamente (HTTP $STATUS)"
+            exit 1
+          fi
